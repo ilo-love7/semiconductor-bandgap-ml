@@ -183,30 +183,78 @@ def plot_leakage(leak: pd.DataFrame) -> Path:
     return _save(fig, "06_split_leakage.png")
 
 
-def plot_gnn_vs_gbm(gnn_hist: Dict[str, List[float]], gnn_mae: float,
-                    gbm_mae: float, n_train: int) -> Path:
-    """GNN training curve plus the equal-budget head-to-head."""
-    fig, axes = plt.subplots(1, 2, figsize=(9, 3.3))
+def plot_gnn_vs_gbm(res: Dict) -> Path:
+    """Training curve, the budget ladder, and the paired bootstrap interval.
 
+    Three panels because the original two-panel version invited a misreading:
+    it compared one CGCNN number against one LightGBM number with no error bar,
+    while the training curve beside it showed the network was still improving.
+    """
+    hist = res["history"]
+    budget = res.get("budget", [])
+    delta = res.get("delta", {})
+    fig, axes = plt.subplots(1, 3, figsize=(13.0, 3.5),
+                             gridspec_kw={"width_ratios": [1.25, 1.0, 1.0]})
+
+    # (a) training curve, with the two budgets marked
     ax = axes[0]
-    ax.plot(gnn_hist["epoch"], gnn_hist["train_mae"], color=C_MAIN, lw=1.5,
-            label="train")
-    ax.plot(gnn_hist["epoch"], gnn_hist["val_mae"], color=C_ALT, lw=1.5,
-            label="validation")
-    ax.set_xlabel("epoch"); ax.set_ylabel("MAE (eV)")
-    ax.set_title("Crystal-graph network training")
-    ax.legend(frameon=False, fontsize=8)
+    ep = hist["epoch"]
+    ax.plot(ep, hist["train_mae"], color=C_MAIN, lw=1.5, label="train")
+    ax.plot(ep, hist["val_mae"], color=C_ALT, lw=1.6, label="validation")
+    best_ep = res.get("best_epoch", ep[-1])
+    best_val = hist["val_mae"][best_ep - 1]
+    ax.scatter([best_ep], [best_val], s=26, color=C_ALT, zorder=5,
+               edgecolors="white", linewidths=0.6)
+    ax.axvline(10, color=C_GREY, ls="--", lw=1)
+    ax.annotate("10-epoch budget", xy=(10, ax.get_ylim()[1]),
+                xytext=(4, -12), textcoords="offset points",
+                fontsize=7.5, color=C_GREY, rotation=90, va="top")
+    ax.annotate(f"best val {best_val:.3f} eV\nat epoch {best_ep}",
+                xy=(best_ep, best_val), xytext=(10, -26),
+                textcoords="offset points", fontsize=7.5, color=C_ALT)
+    ax.set_xlabel("epoch")
+    ax.set_ylabel("MAE (eV)")
+    ax.set_title(f"CGCNN converged in {res.get('epochs_run', len(ep))} epochs "
+                 f"(of {res.get('epochs', len(ep))})")
+    ax.legend(frameon=False, fontsize=8, loc="upper right")
 
+    # (b) the budget ladder
     ax = axes[1]
-    names = ["LightGBM\n(descriptors)", "CGCNN\n(crystal graph)"]
-    vals = [gbm_mae, gnn_mae]
-    bars = ax.bar(names, vals, color=[C_MAIN, C_ACCENT], edgecolor="none", width=0.5)
+    names = [f"LightGBM\n(descriptors)\n{res.get('gbm_seconds', float('nan')):.0f} s"]
+    vals = [res["gbm_mae"]]
+    colors = [C_MAIN]
+    for row in budget:
+        names.append(f"CGCNN\n{row['epochs']} ep\n{row['seconds']:.0f} s")
+        vals.append(row["test_mae"])
+        colors.append(C_ACCENT if row["epochs"] == best_ep else C_GREY)
+    bars = ax.bar(names, vals, color=colors, edgecolor="none", width=0.6)
     for b, v in zip(bars, vals):
-        ax.text(b.get_x() + b.get_width() / 2, v + 0.008, f"{v:.3f}",
-                ha="center", fontsize=9)
+        ax.text(b.get_x() + b.get_width() / 2, v + 0.012, f"{v:.3f}",
+                ha="center", fontsize=8.5)
     ax.set_ylabel("test MAE (eV)")
-    ax.set_title(f"Equal data budget: {n_train:,} training crystals")
-    ax.set_ylim(0, max(vals) * 1.25)
+    ax.set_title(f"Equal data: {res['n_train']:,} training crystals")
+    ax.set_ylim(0, max(vals) * 1.30)
+    ax.tick_params(axis="x", labelsize=7.2)
+
+    # (c) paired bootstrap of the difference
+    ax = axes[2]
+    if delta.get("samples"):
+        ax.hist(delta["samples"], bins=60, color=C_MAIN, alpha=0.75,
+                edgecolor="none")
+        ax.axvline(0, color=C_ALT, lw=1.2, ls="--")
+        ax.axvline(delta["delta_mae"], color=C_ACCENT, lw=1.6)
+        for v in (delta["ci_lo"], delta["ci_hi"]):
+            ax.axvline(v, color=C_GREY, lw=0.9, ls=":")
+        ax.set_xlabel("MAE(CGCNN) − MAE(LightGBM)   (eV)")
+        ax.set_ylabel("bootstrap draws")
+        ax.set_title(f"Δ = {delta['delta_mae']:+.3f} eV "
+                     f"[{delta['ci_lo']:+.3f}, {delta['ci_hi']:+.3f}]")
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.32)
+        ax.annotate(f"P(CGCNN better) = {delta['p_a_better']:.2f}",
+                    xy=(0.97, 0.95), xycoords="axes fraction", fontsize=8,
+                    color=C_ALT, va="top", ha="right")
+    else:
+        ax.axis("off")
     return _save(fig, "07_gnn_vs_gbm.png")
 
 

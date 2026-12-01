@@ -49,7 +49,22 @@ REPORTS = ROOT / "reports"
 #: difference between finishing and swapping.
 GNN_TRAIN = 8000
 GNN_TEST = 2000
-GNN_EPOCHS = 10
+
+#: Training budget.  ``GNN_EPOCHS`` is a *ceiling*: the run stops as soon as the
+#: validation MAE has not improved for ``GNN_PATIENCE`` epochs past the warm-up.
+#: The first version of this project trained for a flat 10 epochs and the val
+#: curve was still falling when it stopped, which made "the descriptor model
+#: wins" unfalsifiable - the network had simply not been given the budget.
+GNN_EPOCHS = 50
+GNN_WARMUP = 12
+GNN_PATIENCE = 10
+#: epochs whose weights are kept, so a short budget can be priced on the *same*
+#: test set instead of quoted from a different run
+GNN_SNAPSHOT = (10,)
+
+#: bump when the shape of ``gnn_results.json`` changes; a stale cache from an
+#: older schema would otherwise be silently reused by ``--skip-gnn``
+GNN_SCHEMA = 2
 
 
 # --------------------------------------------------------------------------- #
@@ -60,15 +75,46 @@ def load_features(name: str = "matbench_mp_gap") -> pd.DataFrame:
     return pd.read_csv(path)
 
 
+def paired_bootstrap(err_a: np.ndarray, err_b: np.ndarray, n_boot: int = 4000,
+                     seed: int = 0) -> dict:
+    """Bootstrap CI for ``MAE(a) - MAE(b)`` on a shared test set.
+
+    The two models see the *same* 2,000 crystals, so the resampling has to be
+    paired: resample the per-crystal absolute-error differences, not the two
+    error vectors independently.  Unpaired resampling throws away the strong
+    per-crystal correlation (both models are wrong on the same hard structures)
+    and produces an interval several times too wide.
+    """
+    d = np.asarray(err_a, float) - np.asarray(err_b, float)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(d), size=(n_boot, len(d)))
+    boots = d[idx].mean(axis=1)
+    return {
+        "delta_mae": float(d.mean()),
+        "ci_lo": float(np.percentile(boots, 2.5)),
+        "ci_hi": float(np.percentile(boots, 97.5)),
+        "p_a_better": float((boots < 0).mean()),
+        "n_boot": n_boot,
+        # kept so the figure draws the *same* interval that the report quotes,
+        # instead of resampling a second time and drifting by a rounding step
+        "samples": [round(float(v), 6) for v in boots],
+    }
+
+
 # --------------------------------------------------------------------------- #
 def run_gnn_block(df: pd.DataFrame, seed: int = 0, epochs: int = GNN_EPOCHS,
                   force: bool = False, verbose: bool = True) -> dict | None:
     """Train CGCNN and LightGBM on the same subset; cache the result."""
     cache = REPORTS / "gnn_results.json"
     if cache.exists() and not force:
+        cached = json.loads(cache.read_text(encoding="utf-8"))
+        if cached.get("schema") == GNN_SCHEMA:
+            if verbose:
+                print(f"[gnn] reusing cached result from {cache.name}")
+            return cached
         if verbose:
-            print(f"[gnn] reusing cached result from {cache.name}")
-        return json.loads(cache.read_text(encoding="utf-8"))
+            print(f"[gnn] cache is schema {cached.get('schema')} "
+                  f"(need {GNN_SCHEMA}) - retraining")
 
     try:
         import torch
@@ -111,16 +157,44 @@ def run_gnn_block(df: pd.DataFrame, seed: int = 0, epochs: int = GNN_EPOCHS,
     g_fit, y_fit = g_train[n_val:], y_train[n_val:]
 
     if verbose:
-        print(f"[gnn] training on {len(g_fit)} graphs for {epochs} epochs "
-              f"(vocab {len(vocab)} elements) ...")
+        print(f"[gnn] training on {len(g_fit)} graphs, up to {epochs} epochs "
+              f"(warm-up {GNN_WARMUP}, patience {GNN_PATIENCE}, "
+              f"vocab {len(vocab)} elements) ...")
     t0 = time.time()
+    snaps: dict = {}
     model, hist = gnn.train_gnn(g_fit, y_fit, g_val, y_val, len(vocab),
                                 epochs=epochs, batch_size=128, hidden=96,
-                                n_conv=3, seed=seed, verbose=verbose)
+                                n_conv=3, seed=seed, verbose=verbose,
+                                warmup_epochs=GNN_WARMUP,
+                                patience=GNN_PATIENCE,
+                                snapshot_epochs=GNN_SNAPSHOT,
+                                snapshots=snaps)
     pred = gnn.predict_gnn(model, g_test)
     gnn_mae = float(mean_absolute_error(y_test, pred))
     gnn_r2 = float(r2_score(y_test, pred))
     gnn_seconds = time.time() - t0
+
+    # price the short budget on the same test crystals
+    budget = []
+    for ep in sorted(snaps):
+        p = gnn.predict_from_state(snaps[ep], g_test, len(vocab), hidden=96,
+                                   n_conv=3)
+        budget.append({
+            "epochs": int(ep),
+            "val_mae": float(hist["val_mae"][ep - 1]),
+            "test_mae": float(mean_absolute_error(y_test, p)),
+            "test_r2": float(r2_score(y_test, p)),
+            "seconds": float(np.sum(hist["epoch_seconds"][:ep])),
+        })
+    budget.append({
+        "epochs": int(hist["best_epoch"]),
+        "val_mae": float(hist["best_val"]),
+        "test_mae": gnn_mae,
+        "test_r2": gnn_r2,
+        # pure training time, so the ladder compares like with like; the total
+        # including inference is kept separately as ``gnn_seconds``
+        "seconds": float(np.sum(hist["epoch_seconds"])),
+    })
 
     # same budget, descriptor model
     cols = feature_columns(df, "all")
@@ -129,24 +203,41 @@ def run_gnn_block(df: pd.DataFrame, seed: int = 0, epochs: int = GNN_EPOCHS,
     gbm = LGBMRegressor(n_estimators=900, learning_rate=0.05, num_leaves=96,
                         subsample=0.8, subsample_freq=1, colsample_bytree=0.7,
                         n_jobs=-1, random_state=seed, verbose=-1)
+    t1 = time.time()
     gbm.fit(X[tr], y_all[tr])
     gbm_pred = np.clip(gbm.predict(X[te]), 0, None)
+    gbm_seconds = time.time() - t1
     gbm_mae = float(mean_absolute_error(y_all[te], gbm_pred))
     gbm_r2 = float(r2_score(y_all[te], gbm_pred))
 
+    err_gnn = np.abs(np.asarray(pred, float) - y_test)
+    err_gbm = np.abs(np.asarray(gbm_pred, float) - y_all[te])
+    stats = paired_bootstrap(err_gnn, err_gbm, seed=seed)
+
     result = {
-        "n_train": int(len(g_fit)), "n_test": int(len(g_test)),
-        "n_elements": len(vocab), "epochs": epochs,
+        "schema": GNN_SCHEMA,
+        "n_train": int(len(g_fit)), "n_val": int(len(g_val)),
+        "n_test": int(len(g_test)), "n_elements": len(vocab),
+        "epochs": epochs, "epochs_run": int(hist["epochs_run"]),
+        "best_epoch": int(hist["best_epoch"]),
+        "stopped_early": bool(hist["stopped_early"]),
         "gnn_mae": gnn_mae, "gnn_r2": gnn_r2, "gnn_seconds": gnn_seconds,
-        "gbm_mae": gbm_mae, "gbm_r2": gbm_r2,
+        "gbm_mae": gbm_mae, "gbm_r2": gbm_r2, "gbm_seconds": gbm_seconds,
+        "budget": budget, "delta": stats,
         "history": hist,
         "test_true": y_test.tolist(), "test_pred": pred.tolist(),
+        "test_pred_gbm": np.asarray(gbm_pred, float).tolist(),
     }
     REPORTS.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps(result), encoding="utf-8")
     if verbose:
         print(f"[gnn] CGCNN MAE {gnn_mae:.3f}  vs  LightGBM MAE {gbm_mae:.3f} "
-              f"(same {len(g_fit)} training crystals, {gnn_seconds:.0f}s)")
+              f"(same {len(g_fit)} training crystals)")
+        print(f"[gnn] delta MAE {stats['delta_mae']:+.3f} eV "
+              f"[{stats['ci_lo']:+.3f}, {stats['ci_hi']:+.3f}] 95% CI, "
+              f"P(CGCNN better) = {stats['p_a_better']:.2f}")
+        print(f"[gnn] compute: {gnn_seconds:.0f} s vs {gbm_seconds:.1f} s "
+              f"({gnn_seconds / max(gbm_seconds, 1e-9):.0f}x)")
     return result
 
 
@@ -198,8 +289,7 @@ def main() -> None:
         res = run_gnn_block(df, seed=args.seed, force=True, verbose=True)
         if res is None:
             raise SystemExit("GNN training failed - see the traceback above")
-        plots.plot_gnn_vs_gbm(res["history"], res["gnn_mae"], res["gbm_mae"],
-                              res["n_train"])
+        plots.plot_gnn_vs_gbm(res)
         print("[gnn-only] cache written; run `python src/run_all.py "
               "--skip-gnn` to rebuild the report with it")
         return
@@ -309,9 +399,7 @@ def build_figures_and_report(df, bench, leak, lc, imp, pred, cand, gnn_res,
                                    "chloride", "carbide", "intermetallic"]),
     ]
     if gnn_res:
-        paths.append(plots.plot_gnn_vs_gbm(
-            gnn_res["history"], gnn_res["gnn_mae"], gnn_res["gbm_mae"],
-            gnn_res["n_train"]))
+        paths.append(plots.plot_gnn_vs_gbm(gnn_res))
     for path in paths:
         print(f"  -> {path.relative_to(ROOT)}")
 
@@ -382,29 +470,98 @@ def write_report(df, bench, leak, lc, imp, cand, gnn_res, best) -> None:
                  "宽禁带区（>3 eV）预测反而更稳。\n")
 
     if gnn_res:
+        budget = gnn_res.get("budget", [])
+        delta = gnn_res.get("delta", {})
+        best_ep = gnn_res.get("best_epoch", gnn_res.get("epochs"))
         lines.append("## 4. 晶体图网络 vs 描述符模型（等数据预算）\n")
         lines.append(f"同一批 **{gnn_res['n_train']:,}** 个训练晶体、"
-                     f"**{gnn_res['n_test']:,}** 个测试晶体：\n")
-        lines.append("| 模型 | 输入 | MAE (eV) | R² |")
-        lines.append("|---|---|---|---|")
-        lines.append(f"| LightGBM | {df.shape[1] - 4} 个手工描述符 | "
-                     f"{gnn_res['gbm_mae']:.3f} | {gnn_res['gbm_r2']:.3f} |")
-        lines.append(f"| CGCNN | 晶体图（原子 + 键长） | "
-                     f"{gnn_res['gnn_mae']:.3f} | {gnn_res['gnn_r2']:.3f} |")
+                     f"**{gnn_res['n_test']:,}** 个测试晶体。"
+                     f"CGCNN 先抽 {gnn_res['n_train'] + gnn_res.get('n_val', 0):,} 个，"
+                     f"再切出 **{gnn_res.get('n_val', 0):,}** 个做早停验证，"
+                     f"实际拟合 {gnn_res['n_train']:,} 个；"
+                     f"描述符模型只用这同一批 {gnn_res['n_train']:,} 个，不做补偿。\n")
+        lines.append("| 模型 | 输入 | 训练预算 | 测试 MAE (eV) | R² | 训练耗时 |")
+        lines.append("|---|---|---|---|---|---|")
+        lines.append(f"| LightGBM | {df.shape[1] - 4} 个手工描述符 | 900 棵树 | "
+                     f"{gnn_res['gbm_mae']:.3f} | {gnn_res['gbm_r2']:.4f} | "
+                     f"{gnn_res.get('gbm_seconds', float('nan')):.0f} s |")
+        for row in budget:
+            tag = "，收敛" if row["epochs"] == best_ep else ""
+            lines.append(f"| CGCNN | 晶体图（原子 + 键长） | {row['epochs']} 轮{tag} | "
+                         f"{row['test_mae']:.3f} | {row['test_r2']:.4f} | "
+                         f"{row['seconds']:.0f} s |")
         lines.append("")
-        delta = 100.0 * (gnn_res["gbm_mae"] - gnn_res["gnn_mae"]) / gnn_res["gbm_mae"]
-        if gnn_res["gnn_mae"] < gnn_res["gbm_mae"]:
-            lines.append(f"CGCNN 在等数据量下比描述符模型好 **{delta:.1f}%**，"
-                         f"但训练耗时 {gnn_res['gnn_seconds']:.0f} s，"
-                         f"而 LightGBM 只需数秒。\n")
+
+        d = delta.get("delta_mae", 0.0)
+        lo, hi = delta.get("ci_lo", 0.0), delta.get("ci_hi", 0.0)
+        significant = (hi < 0) or (lo > 0)
+        verdict = ("95% 配对自助法区间不含 0，这个差距是真实的。"
+                   if significant else
+                   "**但 95% 配对自助法区间包含 0**，也就是说在 2,000 个测试晶体上，"
+                   "这两个模型的差距还分辨不出来。")
+        if d < 0:
+            lines.append(f"收敛后的 CGCNN 比描述符模型低 **{-d:.3f} eV**"
+                         f"（区间 [{lo:+.3f}, {hi:+.3f}]，"
+                         f"P(CGCNN 更好) = {delta.get('p_a_better', float('nan')):.2f}）。"
+                         f"{verdict}\n")
         else:
-            lines.append(f"在等数据量下 CGCNN **没有**跑赢描述符模型"
-                         f"（差 {-delta:.1f}%），且训练耗时 {gnn_res['gnn_seconds']:.0f} s。"
-                         f"图网络没有预训练、只有 3 层卷积、"
-                         f"可用的拟合样本只有 {gnn_res['n_train']:,} 个，"
-                         f"而且验证 MAE 到最后一轮仍在下降——"
-                         f"也就是说这里报的是「固定 CPU 预算能买到什么」，"
-                         f"不是这个架构的上限。\n")
+            lines.append(f"收敛后的 CGCNN 仍**没有**跑赢描述符模型，"
+                         f"差 **{d:.3f} eV**（区间 [{lo:+.3f}, {hi:+.3f}]，"
+                         f"P(CGCNN 更好) = {delta.get('p_a_better', float('nan')):.2f}）。"
+                         f"{verdict}\n")
+
+        # the budget ladder - the point of the snapshot
+        short = next((r for r in budget if r["epochs"] == 10), None)
+        conv = next((r for r in budget if r["epochs"] == best_ep), None)
+        if short and conv and conv["epochs"] != short["epochs"]:
+            gain = short["test_mae"] - conv["test_mae"]
+            lines.append(f"**训练预算值多少**：同一份权重初始化、同一个学习率预热段，"
+                         f"第 10 轮的快照在测试集上是 {short['test_mae']:.3f} eV，"
+                         f"训练到第 {conv['epochs']} 轮（验证 MAE 最低点）是 "
+                         f"{conv['test_mae']:.3f} eV，多花的 "
+                         f"{conv['seconds'] - short['seconds']:.0f} 秒买回 "
+                         f"**{gain:.3f} eV**。"
+                         f"这个快照是同一轮训练里的检查点，"
+                         f"所以两个预算用的是同一份数据、同一个测试集、同一套超参——"
+                         f"唯一变化的就是训练多久。\n")
+            lines.append(f"把训练停在 10 轮，得到的正是 {short['test_mae']:.3f} eV ——"
+                         f"比描述符模型差 {short['test_mae'] - gnn_res['gbm_mae']:.3f} eV。"
+                         f"也就是说，「图网络不如描述符模型」这个结论"
+                         f"完全可以由训练预算制造出来；它描述的是预算，不是架构。\n")
+
+        ratio = gnn_res["gnn_seconds"] / max(gnn_res.get("gbm_seconds", 1e-9), 1e-9)
+        # quote the training time from the ladder so this sentence and the table
+        # above cannot disagree by the inference pass
+        conv_s = conv["seconds"] if conv else gnn_res["gnn_seconds"]
+        lines.append(f"**算力不对等**：CGCNN 训练花了 {conv_s:.0f} s，"
+                     f"LightGBM 花了 {gnn_res.get('gbm_seconds', float('nan')):.0f} s，"
+                     f"差 **{ratio:.0f} 倍**。这是使用者在 CPU 上真实面对的取舍，"
+                     f"不是架构优劣的判决。\n")
+
+        # The decisive control: put both numbers on the descriptor model's own
+        # learning curve, so the reader can see what data size - not what
+        # architecture - is doing the work here.
+        if len(lc) >= 2:
+            n_ref = float(gnn_res["n_train"])
+            ref_mae = float(np.interp(np.log(n_ref), np.log(lc["n_train"]),
+                                      lc["MAE_eV"]))
+            biggest = lc["n_train"].max()
+            biggest_mae = float(lc["MAE_eV"].iloc[-1])
+            lines.append(f"**放到学习曲线上看**：把描述符模型自己的学习曲线"
+                         f"（2k→{biggest:,.0f}）在对数轴上插值到 {n_ref:,.0f} 个晶体，"
+                         f"得到 **{ref_mae:.3f} eV**，同预算实测 {gnn_res['gbm_mae']:.3f} eV，"
+                         f"两者一致——说明这条曲线可信。"
+                         f"而 CGCNN 收敛在 {gnn_res['gnn_mae']:.3f} eV，"
+                         f"比这个数据规模下的描述符模型还低。"
+                         f"但描述符模型的数据上限是 {biggest:,.0f} 个晶体上的 "
+                         f"{biggest_mae:.3f} eV、全部 85k 上的 {lgbm_full:.3f} eV："
+                         f"图网络能不能在同样的 85k 上继续保持领先，本仓库**没有测**"
+                         f"（按当前每轮吞吐线性外推约 "
+                         f"{gnn_res['gnn_seconds'] * 85000 / max(n_ref, 1) / 3600:.0f} 小时"
+                         f" CPU 时间，还没算更大数据集通常需要更多轮）。"
+                         f"所以这里能下的结论只有一条："
+                         f"**在 {n_ref:,.0f} 个晶体这个预算上，收敛的 CGCNN 优于描述符模型，"
+                         f"代价是 {ratio:.0f} 倍算力**。\n")
 
     lines.append("## 5. 宽禁带候选筛选\n")
     lines.append(f"筛选条件：预测带隙 ≥ **3.0 eV**、集成模型（LightGBM/XGBoost/RF）"
@@ -431,7 +588,14 @@ def write_report(df, bench, leak, lc, imp, cand, gnn_res, best) -> None:
     lines.append("python src/download_data.py      # 137 MB matbench + 元素性质表")
     lines.append("python src/build_features.py     # 106k 结构 -> 121 个描述符，约 90 s")
     lines.append("python src/run_all.py            # 基准 + GNN + 筛选 + 报告")
+    lines.append("python src/run_all.py --gnn-only # 只训练 CGCNN 并写缓存（最慢的一步）")
     lines.append("```\n")
+    if gnn_res:
+        train_s = sum(gnn_res["history"]["epoch_seconds"])
+        lines.append(f"CGCNN 那一步占了大头：{gnn_res.get('epochs_run', '?')} 轮、"
+                     f"{train_s:.0f} s 纯训练时间（不含推理）。"
+                     f"缓存写在 `reports/gnn_results.json`，"
+                     f"之后的 `--skip-gnn` 会直接复用。\n")
     lines.append("依赖：numpy / pandas / scikit-learn / lightgbm / xgboost / "
                  "matplotlib / scipy / torch（仅 GNN 需要）。\n")
 

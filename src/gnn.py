@@ -23,8 +23,9 @@ Public API
 ``build_graph``        - one structure dict -> dict of numpy arrays
 ``GraphDataset``       - list of structure dicts -> cached graphs
 ``CrystalGCN``         - the torch module
-``train_gnn``          - training loop with early stopping on a val split
+``train_gnn``          - training loop with warm-up, early stopping, snapshots
 ``predict_gnn``        - batched inference
+``predict_from_state`` - inference from a saved ``state_dict`` (epoch snapshots)
 """
 
 from __future__ import annotations
@@ -239,11 +240,44 @@ def _collate_with_ids(batch):
 # --------------------------------------------------------------------------- #
 # training
 # --------------------------------------------------------------------------- #
+def _lr_lambda(warmup_epochs: int, total_epochs: int, floor: float = 0.01):
+    """Constant LR during warm-up, then cosine decay to ``floor`` x base.
+
+    The schedule is *deliberately* not a plain cosine over the whole run.  A
+    cosine annealed over N epochs is not a prefix of one annealed over 2N, so a
+    short run and a long run would differ in two ways at once (budget *and*
+    learning-rate history) and the comparison would be uninterpretable.  With a
+    flat warm-up the first ``warmup_epochs`` epochs of any run are identical, so
+    an epoch-10 snapshot is literally "what a 10-epoch budget buys" and can be
+    compared against the converged model without an asterisk.
+    """
+
+    def fn(epoch: int) -> float:
+        if epoch < warmup_epochs:
+            return 1.0
+        span = max(total_epochs - warmup_epochs, 1)
+        t = min((epoch - warmup_epochs) / span, 1.0)
+        return floor + (1.0 - floor) * 0.5 * (1.0 + float(np.cos(np.pi * t)))
+
+    return fn
+
+
 def train_gnn(graphs_train, y_train, graphs_val, y_val, n_elements: int,
               epochs: int = 30, batch_size: int = 64, lr: float = 1e-3,
               hidden: int = 128, n_conv: int = 3, seed: int = 0,
-              verbose: bool = True) -> tuple:
-    """Train the CGCNN; returns (model, history)."""
+              verbose: bool = True, warmup_epochs: int = 0,
+              patience: int = 0, snapshot_epochs: Sequence[int] = (),
+              snapshots: dict | None = None) -> tuple:
+    """Train the CGCNN; returns ``(model, history)``.
+
+    ``patience`` enables early stopping, but only *after* the warm-up phase:
+    during the flat-LR warm-up a plateau is expected and stopping there would
+    exit before the annealing that actually produces the final gain.
+
+    ``snapshot_epochs`` + ``snapshots`` keep a copy of the weights at chosen
+    epochs.  The caller uses them to price a shorter compute budget on the same
+    test set instead of quoting a number from a different run.
+    """
     if not TORCH_OK:
         raise RuntimeError("torch is not available in this interpreter")
 
@@ -251,7 +285,8 @@ def train_gnn(graphs_train, y_train, graphs_val, y_val, n_elements: int,
     np.random.seed(seed)
     model = CrystalGCN(n_elements, hidden=hidden, n_conv=n_conv)
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-5)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, _lr_lambda(warmup_epochs, epochs))
 
     train_loader = DataLoader(GraphDataset(graphs_train, y_train),
                               batch_size=batch_size, shuffle=True,
@@ -260,8 +295,10 @@ def train_gnn(graphs_train, y_train, graphs_val, y_val, n_elements: int,
                             batch_size=256, shuffle=False,
                             collate_fn=_collate_with_ids)
 
-    history = {"epoch": [], "train_mae": [], "val_mae": []}
+    history = {"epoch": [], "train_mae": [], "val_mae": [], "lr": [],
+               "epoch_seconds": []}
     best_state, best_val, best_epoch = None, np.inf, -1
+    stopped_early = False
 
     for ep in range(1, epochs + 1):
         model.train()
@@ -276,18 +313,23 @@ def train_gnn(graphs_train, y_train, graphs_val, y_val, n_elements: int,
             opt.step()
             total += float(loss) * len(target)
             seen += len(target)
-        sched.step()
         train_mae = total / max(seen, 1)
 
         val_mae = _eval_mae(model, val_loader)
         history["epoch"].append(ep)
         history["train_mae"].append(train_mae)
         history["val_mae"].append(val_mae)
+        history["lr"].append(float(opt.param_groups[0]["lr"]))
+        history["epoch_seconds"].append(time.time() - t0)
         if val_mae < best_val:
             best_val, best_epoch = val_mae, ep
             best_state = {k: v.clone() for k, v in model.state_dict().items()}
+        if snapshots is not None and ep in snapshot_epochs:
+            snapshots[ep] = {k: v.clone() for k, v in model.state_dict().items()}
+        sched.step()
         if verbose:
             print(f"  epoch {ep:3d}  train {train_mae:.3f}  val {val_mae:.3f}  "
+                  f"lr {opt.param_groups[0]['lr']:.2e}  "
                   f"({time.time() - t0:.0f}s)", flush=True)
         # The per-batch activation tensors are large (a 128-graph batch expands
         # ~60k edges to a 32-dim basis), and CPython's refcounting does not
@@ -295,10 +337,24 @@ def train_gnn(graphs_train, y_train, graphs_val, y_val, n_elements: int,
         # set flat over a long run, which matters on machines with < 8 GB free.
         gc.collect()
 
+        # Early stopping is gated on the warm-up: a flat-LR plateau is expected,
+        # and quitting there would skip the annealing that delivers the gain.
+        if patience and ep > warmup_epochs and (ep - best_epoch) >= patience:
+            stopped_early = True
+            if verbose:
+                print(f"  early stop: no improvement for {patience} epochs "
+                      f"after warm-up (best epoch {best_epoch})")
+            break
+
     if best_state is not None:
         model.load_state_dict(best_state)
+    history["best_epoch"] = int(best_epoch)
+    history["best_val"] = float(best_val)
+    history["stopped_early"] = stopped_early
+    history["epochs_run"] = len(history["epoch"])
     if verbose:
-        print(f"  best val MAE {best_val:.3f} eV at epoch {best_epoch}")
+        print(f"  best val MAE {best_val:.3f} eV at epoch {best_epoch} "
+              f"({len(history['epoch'])} epochs run)")
     return model, history
 
 
@@ -326,3 +382,15 @@ def predict_gnn(model, graphs, batch_size: int = 256) -> np.ndarray:
         for node_idx, edge_index, edge_dist, graph_id, _ in loader:
             out.append(model(node_idx, edge_index, edge_dist, graph_id).numpy())
     return np.clip(np.concatenate(out), 0.0, None)
+
+
+def predict_from_state(state: dict, graphs, n_elements: int, hidden: int = 96,
+                       n_conv: int = 3, batch_size: int = 256) -> np.ndarray:
+    """Inference from a saved ``state_dict``, rebuilding the module around it.
+
+    Used to price an epoch snapshot on the test set: the alternative would be to
+    keep several live models resident, and each one holds its own Adam state.
+    """
+    model = CrystalGCN(n_elements, hidden=hidden, n_conv=n_conv)
+    model.load_state_dict(state)
+    return predict_gnn(model, graphs, batch_size=batch_size)

@@ -48,9 +48,11 @@ out of those numbers, and this repository measures all three:
    neighbour statistics for 106 k crystals takes 90 s and 27 extra columns. The
    ablation shows they buy **0.015 eV** — a 4 % relative improvement, which is
    far less than the effort implies.
-3. **A GNN is not automatically better.** A CGCNN trained from scratch on 8,000
-   crystals is compared against gradient-boosted trees on the same data, so the
-   "graph networks win" claim is tested rather than assumed.
+3. **A GNN verdict is only as good as its training budget.** A CGCNN trained
+   from scratch on 7,334 crystals is compared against gradient-boosted trees on
+   the same data. Trained for 10 epochs it loses by 0.086 eV; trained to
+   convergence it wins by 0.062 eV (95 % paired-bootstrap CI excludes zero). Both
+   numbers come from the *same* run — see the budget ladder below.
 
 ## What it does
 
@@ -93,8 +95,8 @@ python src/build_features.py               # -> data/processed/*_features.csv.gz
 python src/run_all.py
 ```
 
-A full run is roughly 20 minutes on 8 CPU cores, most of it the CGCNN. Drop
-`--skip-gnn` for a ~4 minute run, or `--quick` for a smoke test:
+A full run is roughly 70 minutes on 6 CPU cores, and the CGCNN is ~65 of them.
+Drop `--skip-gnn` for a ~4 minute run, or `--quick` for a smoke test:
 
 ```bash
 python src/run_all.py --skip-gnn
@@ -188,32 +190,47 @@ not uniformly across the range. A model with 0.355 eV MAE is useful for
 **screening** — separating likely wide-gap candidates from likely metals — and is
 not a substitute for a DFT calculation on any individual candidate.
 
-### Crystal-graph network vs descriptors
+### Crystal-graph network vs descriptors — and why the first answer was wrong
 
-Same data budget, same split, same test set — 7,334 training crystals and 2,000
-held-out crystals:
+Same split, same test set, same 7,334 fitted training crystals. The CGCNN draws
+8,000, holds 666 out for early stopping, and fits the rest; the descriptor model
+is handed exactly the same 7,334:
 
-| model | MAE (eV) | R² | training time |
-|---|---|---|---|
-| LightGBM on 121 descriptors | **0.527** | **0.714** | ~30 s |
-| CGCNN, 10 epochs, from scratch | 0.579 | 0.649 | 1,034 s |
+| model | input | budget | test MAE (eV) | R² | training time |
+|---|---|---|---|---|---|
+| LightGBM | 121 descriptors | 900 trees | 0.527 | 0.7140 | 17 s |
+| CGCNN | crystal graph | 10 epochs | 0.614 | 0.6139 | 807 s |
+| CGCNN | crystal graph | 38 epochs (converged) | **0.465** | **0.7346** | 3,876 s |
 
-**The graph network loses here**, by 0.052 eV, at roughly 35× the training cost.
-That is not an argument that GNNs are bad — it is an argument about data scale.
-The CGCNN learns its representation from scratch and has 7 k crystals to do it
-with; the descriptor model is handed 121 physically motivated features that were
-tuned on the whole periodic table. Published CGCNN results that beat descriptors
-use the full 106 k set plus longer training.
+**The converged graph network wins**, by 0.062 eV. A paired bootstrap over the
+2,000 test crystals puts the difference at [−0.085, −0.040] eV; the interval
+excludes zero, so this is not test-set noise. It also costs **222×** the training
+time.
 
-Two honest caveats on this comparison:
+The two CGCNN rows are checkpoints of a **single** run, not two runs. The learning
+rate is flat through a 12-epoch warm-up and then cosine-decays, so the epoch-10
+snapshot is literally "what ten epochs buy" on the same weights, the same data and
+the same test set. The only thing that changes between the rows is how long you
+train, and that ladder is worth 0.149 eV.
 
-- **The CGCNN had not converged.** Validation MAE was still falling at the last
-  epoch (0.563 at epoch 10, from 0.835 at epoch 1). More epochs would narrow the
-  gap; this run reports what a fixed CPU budget buys, not the architecture's
-  ceiling.
-- **The comparison is not compute-matched.** 1,034 s of CGCNN against 30 s of
-  LightGBM is the practical trade-off a user faces, not a fair fight between
-  architectures.
+This matters because the earlier version of this repository stopped at 10 epochs —
+while the validation curve was still falling — and concluded that the graph
+network loses. That conclusion was an artifact of the budget. Worth stating
+plainly: **a from-scratch GNN compared against a tuned tree ensemble at a fixed
+epoch count tells you about the epoch count.**
+
+What this still does not say:
+
+- **It is not a claim about 106 k.** The descriptor model's own learning curve
+  interpolates to 0.511 eV at 7,334 crystals (measured at that budget: 0.527),
+  then improves to 0.395 eV at 50 k and 0.355 eV at 85 k. Whether the CGCNN keeps
+  its lead at that scale is untested here — linearly extrapolating the per-epoch
+  cost puts it at roughly 13 hours of CPU time, before counting the extra epochs a
+  larger training set would need.
+- **The compute is not matched.** 3,876 s against 17 s. On a CPU-only machine that
+  is the trade-off a user actually faces, not a fair fight between architectures.
+- **One seed, one split.** The bootstrap interval covers test-set sampling only,
+  not run-to-run variance in training itself.
 
 ### Wide-gap screening — and why the ranking is a warning, not a discovery
 
@@ -269,7 +286,7 @@ Two conclusions follow, and they are the honest output of this stage:
 | ![Learning curve](./reports/figures/05_learning_curve.png) | ![Split leakage](./reports/figures/06_split_leakage.png) |
 | MAE versus training-set size | **Grouped vs random split**, same model |
 | ![CGCNN vs LightGBM](./reports/figures/07_gnn_vs_gbm.png) | ![Screening](./reports/figures/08_screening.png) |
-| CGCNN training curves against the descriptor model | Predicted gap vs ensemble spread for the candidate pool |
+| CGCNN training curve with the two budgets, and the paired bootstrap of the difference | Predicted gap vs ensemble spread for the candidate pool |
 | ![Gap by family](./reports/figures/09_family_gap.png) | |
 | Predicted gap distribution by chemistry family | |
 
@@ -300,10 +317,12 @@ reports/              REPORT.md, CSVs, figures/
 - **`matbench_mp_gap` is PBE, not experimental.** PBE underestimates gaps
   systematically; the model inherits that bias exactly. Nothing here transfers to
   optical gaps without a correction.
-- **The CGCNN is deliberately small.** 8,000 training crystals, 10 epochs, 8 Å
-  cutoff, ≤ 12 neighbours per atom — sized for a CPU-only machine. Published
-  CGCNN results use far more compute; this is a controlled comparison, not a
-  reproduction.
+- **The CGCNN is deliberately small, but it is now trained to convergence.** 7,334
+  fitted crystals, 8 Å cutoff, ≤ 12 neighbours per atom, 96 hidden units, early
+  stopping on a 666-crystal validation slice (38 of 50 allowed epochs used). The
+  *size* is sized for a CPU-only machine; the *budget* is not the bottleneck any
+  more. Published CGCNN results use far more compute and data, so this is a
+  controlled comparison, not a reproduction.
 - **Candidate filtering is heuristic.** The radioactive/toxic/precious lists are
   judgement calls, and "practical" here means "not obviously impractical", not
   "synthesizable".

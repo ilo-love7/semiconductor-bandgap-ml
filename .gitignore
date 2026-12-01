@@ -19,3 +19,6 @@ data/_parts/
 Thumbs.db
 .vscode/
 .idea/
+
+# training logs: the per-epoch history lives in reports/gnn_results.json
+reports/*.log
