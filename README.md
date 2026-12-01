@@ -101,6 +101,15 @@ python src/run_all.py --skip-gnn
 python src/run_all.py --quick --skip-gnn
 ```
 
+On a memory-constrained machine, train the GNN in its own process and reuse the
+cache — the benchmark and the graph network do not have to share a process:
+
+```bash
+python src/run_all.py --gnn-only      # trains CGCNN, writes reports/gnn_results.json
+python src/run_all.py --skip-gnn      # benchmark + report, picks the cache up
+python src/run_all.py --figures-only  # rebuild figures/REPORT.md from saved CSVs
+```
+
 Expected output (abridged):
 
 ```

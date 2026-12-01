@@ -88,6 +88,14 @@ python src/run_all.py --skip-gnn
 python src/run_all.py --quick --skip-gnn
 ```
 
+内存紧张的机器上，把 GNN 放到独立进程训练并复用缓存——基准测试和图网络不必共用一个进程：
+
+```bash
+python src/run_all.py --gnn-only      # 训练 CGCNN，写 reports/gnn_results.json
+python src/run_all.py --skip-gnn      # 基准 + 报告，自动读取缓存
+python src/run_all.py --figures-only  # 从已存 CSV 重建图和 REPORT.md
+```
+
 预期输出（节选）：
 
 ```
