@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# data: regenerable by src/download_data.py + src/build_features.py
+data/raw/
+data/processed/
+data/_parts/
+
+# reports/ and reports/figures/ are committed: they are the evidence the
+# README cites, including the per-structure predictions and the cached GNN run.
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
