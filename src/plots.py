@@ -258,6 +258,90 @@ def plot_gnn_vs_gbm(res: Dict) -> Path:
     return _save(fig, "07_gnn_vs_gbm.png")
 
 
+def plot_gnn_ladder(ladder: Dict) -> Path:
+    """Test MAE against the number of training crystals, and the gap between them.
+
+    Panel (a) is the measurement; panel (b) is the claim that follows from it.
+    A single point (7,334 crystals) cannot tell a data-limited network from an
+    architecture-limited one, and the difference matters: only the first makes
+    the 85 k extrapolation in the report worth quoting.
+    """
+    rows = sorted(ladder["rows"], key=lambda r: r["n_train"])
+    ns = np.array([r["n_train"] for r in rows], float)
+    g = np.array([r["gnn_mae"] for r in rows], float)
+    d = np.array([r["gbm_mae"] for r in rows], float)
+    delta = np.array([r["delta_mae"] for r in rows], float)
+    lo = np.array([r["ci_lo"] for r in rows], float)
+    hi = np.array([r["ci_hi"] for r in rows], float)
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.4, 3.8),
+                             gridspec_kw={"width_ratios": [1.15, 1.0]})
+
+    # (a) the two learning curves
+    ax = axes[0]
+    fit = ladder.get("fit", {})
+    grid = np.logspace(np.log10(ns.min() * 0.85), np.log10(ns.max() * 1.15), 60)
+    for key, ys, colour, label in (("gbm", d, C_MAIN, "LightGBM (descriptors)"),
+                                   ("gnn", g, C_ALT, "CGCNN (crystal graph)")):
+        ax.plot(ns, ys, "o", color=colour, ms=6.5, mec="white", mew=0.7,
+                zorder=5, label=label)
+        if key in fit:
+            a, b = fit[key]["a"], fit[key]["b"]
+            ax.plot(grid, a * grid ** (-b), "-", color=colour, lw=1.4, alpha=0.85,
+                    label=f"fit: MAE ∝ n$^{{-{b:.2f}}}$")
+    ax.set_xscale("log")
+    ax.set_xticks(ns)
+    ax.set_xticklabels([f"{int(v):,}" for v in ns])
+    ax.minorticks_off()
+    ax.set_xlabel("training crystals")
+    ax.set_ylabel("test MAE (eV)")
+    ax.set_title("(a)  Accuracy against the size of the training set")
+    ax.legend(frameon=False, fontsize=7.5, loc="upper right")
+
+    # The 85 k extrapolation is deliberately *not* drawn.  A dashed line running
+    # off the right edge would read as a measurement, and the report argues that
+    # it should not be quoted at all; the numbers stay in the JSON and the text.
+    lo_y = min(d.min(), g.min())
+    hi_y = max(d.max(), g.max())
+    ax.set_ylim(lo_y - 0.10 * (hi_y - lo_y), hi_y + 0.32 * (hi_y - lo_y))
+
+    # annotate only after the y-limits are fixed, otherwise the label lands
+    # outside the axes and silently disappears
+    cross = ladder.get("crossover")
+    if cross and ns.min() <= cross <= ns.max():
+        ax.axvline(cross, color=C_GREY, ls="--", lw=1.0)
+        # label the line at the top of the axes, where no curve or tick lives;
+        # #8a8f96 at 7 pt in the bottom-left corner was too faint to read
+        ax.annotate(f"curves meet near {cross:,.0f}", xy=(cross, hi_y + 0.24 * (hi_y - lo_y)),
+                    xytext=(4, 0), textcoords="offset points", fontsize=7.2,
+                    color="0.30", ha="left", va="center")
+
+    # (b) the gap, with its paired-bootstrap interval
+    ax = axes[1]
+    ax.axhline(0, color="0.35", lw=1.0)
+    ax.errorbar(ns, delta, yerr=[delta - lo, hi - delta], fmt="o", ms=6.5,
+                color=C_MAIN, ecolor=C_MAIN, elinewidth=1.1, capsize=3,
+                mec="white", mew=0.7, zorder=5)
+    # label above the upper end of the interval, so it can never sit on the
+    # zero line or on the error bar it belongs to
+    for n, v, h in zip(ns, delta, hi):
+        ax.annotate(f"{v:+.3f}", xy=(n, h), xytext=(0, 6),
+                    textcoords="offset points", ha="center", va="bottom",
+                    fontsize=7.5, color="0.25")
+    ax.set_xscale("log")
+    ax.set_xticks(ns)
+    ax.set_xticklabels([f"{int(v):,}" for v in ns])
+    ax.minorticks_off()
+    ax.set_xlabel("training crystals")
+    ax.set_ylabel("MAE(CGCNN) − MAE(LightGBM)   (eV)")
+    ax.set_title("(b)  Which way the gap moves as data grows")
+    span = max(abs(np.concatenate([delta, lo, hi]))) * 1.55
+    ax.set_ylim(-span, span)
+    ax.text(0.5, 0.06, "below zero = CGCNN better", transform=ax.transAxes,
+            ha="center", fontsize=7.5, color="0.4")
+    return _save(fig, "08_gnn_data_ladder.png")
+
+
 def plot_screening(cand: pd.DataFrame, all_pred: pd.DataFrame,
                    min_gap: float) -> Path:
     """Predicted gap vs ensemble spread, candidates highlighted."""
@@ -281,7 +365,7 @@ def plot_screening(cand: pd.DataFrame, all_pred: pd.DataFrame,
     ax.barh(fam.index[::-1], fam.values[::-1], color=C_ACCENT, edgecolor="none")
     ax.set_xlabel("candidates")
     ax.set_title("Chemistry of the shortlist")
-    return _save(fig, "08_screening.png")
+    return _save(fig, "09_screening.png")
 
 
 def plot_family_gap(df: pd.DataFrame, families: Sequence[str]) -> Path:
@@ -291,7 +375,7 @@ def plot_family_gap(df: pd.DataFrame, families: Sequence[str]) -> Path:
 
     comps = [json.loads(s) for s in df["comp_json"]] if "comp_json" in df else None
     if comps is None:
-        return _save(plt.figure(), "09_family_gap.png")
+        return _save(plt.figure(), "10_family_gap.png")
     fam = np.array([family_of(c) for c in comps])
     keep = [f for f in families if (fam == f).sum() > 200]
     data = [df["gap_eV"].to_numpy()[fam == f] for f in keep]
@@ -311,4 +395,4 @@ def plot_family_gap(df: pd.DataFrame, families: Sequence[str]) -> Path:
     ax.set_ylabel("DFT gap (eV)")
     ax.set_title("Gap by dominant-anion family")
     ax.tick_params(axis="x", rotation=20)
-    return _save(fig, "09_family_gap.png")
+    return _save(fig, "10_family_gap.png")

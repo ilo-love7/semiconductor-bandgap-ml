@@ -65,6 +65,9 @@ out of those numbers, and this repository measures all three:
   coordination number, nearest-neighbour distance, bond lengths, packing fraction).
 - **Models**: mean baseline, ridge, random forest, LightGBM, XGBoost, and a
   from-scratch CGCNN.
+- **A data ladder for the graph network**: the same CGCNN at 1,833 / 3,667 / 7,334
+  training crystals, each a prefix of the same shuffled pool, which turns "is it
+  data-limited?" from an assumption into a fitted exponent.
 - **Protocol**: `GroupShuffleSplit` on the reduced formula, plus a paired random
   split used only to quantify the leak.
 - **Output**: a ranked shortlist of wide-gap (≥ 3 eV) candidates, filtered for
@@ -112,6 +115,15 @@ python src/run_all.py --skip-gnn      # benchmark + report, picks the cache up
 python src/run_all.py --figures-only  # rebuild figures/REPORT.md from saved CSVs
 ```
 
+The data ladder is a separate ~45 minute job that writes its own cache; a normal
+run only reads that cache, and rerunning the ladder resumes from the rungs it has
+already measured:
+
+```bash
+python src/run_all.py --ladder-only   # 1,833 / 3,667 / 7,334 crystals
+python src/run_all.py --figures-only  # fold the ladder into REPORT.md + fig 08
+```
+
 Expected output (abridged):
 
 ```
@@ -124,6 +136,13 @@ Expected output (abridged):
   random_forest    MAE 0.401  RMSE 0.686  R2  0.8129  metal-acc 0.824
   lightgbm         MAE 0.355  RMSE 0.620  R2  0.8474  metal-acc 0.827
   xgboost          MAE 0.354  RMSE 0.623  R2  0.8458  metal-acc 0.836
+
+[6/7] crystal-graph network
+[ladder] 3 rung(s) in gnn_ladder.json (1,833, 3,667, 7,334)
+[ladder] curves cross near n = 2,074 crystals (CGCNN exponent 0.224, descriptor 0.124)
+[ladder]   low two      b: CGCNN 0.173 / descriptor 0.126; 85k CGCNN 0.326 / descriptor 0.391 eV
+[ladder]   high two     b: CGCNN 0.274 / descriptor 0.123; 85k CGCNN 0.238 / descriptor 0.395 eV
+[ladder]   all three    b: CGCNN 0.224 / descriptor 0.124; 85k CGCNN 0.272 / descriptor 0.393 eV
 ```
 
 ## Results
@@ -221,16 +240,77 @@ epoch count tells you about the epoch count.**
 
 What this still does not say:
 
-- **It is not a claim about 106 k.** The descriptor model's own learning curve
-  interpolates to 0.511 eV at 7,334 crystals (measured at that budget: 0.527),
-  then improves to 0.395 eV at 50 k and 0.355 eV at 85 k. Whether the CGCNN keeps
-  its lead at that scale is untested here — linearly extrapolating the per-epoch
-  cost puts it at roughly 13 hours of CPU time, before counting the extra epochs a
-  larger training set would need.
+- **It is still not a claim about 106 k.** The descriptor model's own learning
+  curve interpolates to 0.511 eV at 7,334 crystals (measured at that budget: 0.527),
+  then improves to 0.395 eV at 50 k and 0.355 eV at 85 k. The data ladder in the
+  section above says the CGCNN's curve is **steeper**, so it is more likely
+  data-limited than architecture-limited — but the exponent moves between 0.17 and
+  0.27 depending on which rungs are fitted, and the extrapolation sits 12× beyond
+  the largest measured point. Measuring 85 k directly would cost roughly 13 hours
+  of CPU time at the current per-epoch throughput, before counting the extra
+  epochs a larger training set needs.
+- **The ladder's LightGBM numbers differ slightly from the benchmark's.** 0.534 eV
+  at 7,334 crystals here against 0.527 eV at 8,000 in the benchmark table, because
+  the ladder gives the descriptor model exactly the crystals the GNN was fitted
+  on. The 0.007 eV difference is the cost of 666 training crystals, and it is
+  removed rather than hidden so that the last rung of the ladder is comparable
+  with the rungs below it.
 - **The compute is not matched.** 3,876 s against 17 s. On a CPU-only machine that
   is the trade-off a user actually faces, not a fair fight between architectures.
 - **One seed, one split.** The bootstrap interval covers test-set sampling only,
   not run-to-run variance in training itself.
+
+### How much data does the graph network need?
+
+One point cannot distinguish a **data-limited** network from an
+**architecture-limited** one, and the difference decides whether the 85 k
+extrapolation is worth quoting at all. Two more rungs were added, each a
+**prefix** of the same shuffled training pool with the same validation slice, the
+same test set and the same epoch ceiling — so a rung differs from the next in
+exactly one variable:
+
+| training crystals | CGCNN test MAE | epochs used | LightGBM test MAE | Δ = CGCNN − LightGBM | 95 % paired CI |
+|---|---|---|---|---|---|
+| 1,833 | 0.634 | 34 | 0.634 | +0.000 | [−0.028, +0.029] |
+| 3,667 | 0.562 | 30 | 0.581 | −0.019 | [−0.045, +0.008] |
+| 7,334 (published) | **0.465** | 38 | 0.534 | **−0.068** | [−0.091, −0.046] |
+
+At 1,833 crystals the two models are **exactly tied**; the graph network's
+advantage appears only above ~2,000 and grows monotonically. Fitting
+`MAE = a·n^-b` gives `b = 0.22` for the CGCNN against `0.12` for the descriptor
+model, which is the shape of a data-limited model.
+
+The 7,334 LightGBM figure here is 0.534 rather than the 0.527 quoted above
+because it is refitted on the GNN's 7,334 crystals — the published run gave it
+all 8,000, including the 666 held out for early stopping, and that 666-crystal
+head start would make the last rung incomparable with the ones below it. The top
+rung's GNN number is **not** retrained: it is the published run, and its paired
+interval is resampled from that model's own per-crystal errors.
+
+**Three points and two parameters is one degree of freedom, so the exponent is
+only as good as its sensitivity to which points are used:**
+
+| fitted on | CGCNN `b` | descriptor `b` | 85 k CGCNN | 85 k descriptor |
+|---|---|---|---|---|
+| the two smallest rungs | 0.173 | 0.126 | 0.326 | 0.391 |
+| the two largest rungs | 0.274 | 0.123 | 0.238 | 0.395 |
+| all three | 0.224 | 0.124 | 0.272 | 0.393 |
+
+The two columns behave completely differently, and that is more informative than
+the exponents themselves. The descriptor model's `b` sits at **0.123–0.126** in
+every fit — it really is a clean power law, which is also why its five-point
+learning curve can be trusted. The CGCNN's `b` swings over **0.173–0.274**, a
+factor of 1.6. So the robust claim is directional: **the graph network's curve is
+steeper in all three fits**, but *how much* steeper is not something three points
+can settle.
+
+The same applies to the extrapolation. At 85 k the CGCNN lands in
+**0.238–0.326 eV** against the descriptor model's 0.391–0.395 eV: the intervals do
+not overlap, so *which model wins* at that scale is stable, while the size of the
+win is not. **The 85 k number is still not a prediction** — it is 12× beyond the
+largest measured point, and whether the power law holds at the top of the range
+is exactly what three points cannot show. What changed is that the *direction* now
+has a measurement behind it instead of an assumption.
 
 ### Wide-gap screening — and why the ranking is a warning, not a discovery
 
@@ -285,12 +365,12 @@ Two conclusions follow, and they are the honest output of this stage:
 | MAE by model and feature set | Top descriptors |
 | ![Learning curve](./reports/figures/05_learning_curve.png) | ![Split leakage](./reports/figures/06_split_leakage.png) |
 | MAE versus training-set size | **Grouped vs random split**, same model |
-| ![CGCNN vs LightGBM](./reports/figures/07_gnn_vs_gbm.png) | ![Screening](./reports/figures/08_screening.png) |
-| CGCNN training curve with the two budgets, and the paired bootstrap of the difference | Predicted gap vs ensemble spread for the candidate pool |
-| ![Gap by family](./reports/figures/09_family_gap.png) | |
-| Predicted gap distribution by chemistry family | |
+| ![CGCNN vs LightGBM](./reports/figures/07_gnn_vs_gbm.png) | ![GNN data ladder](./reports/figures/08_gnn_data_ladder.png) |
+| CGCNN training curve with the two budgets, and the paired bootstrap of the difference | Both models' learning curves on the same data ladder, and the gap between them |
+| ![Screening](./reports/figures/09_screening.png) | ![Gap by family](./reports/figures/10_family_gap.png) |
+| Predicted gap vs ensemble spread for the candidate pool | Predicted gap distribution by chemistry family |
 
-The full set (9 figures) is in [`reports/figures/`](./reports/figures).
+The full set (10 figures) is in [`reports/figures/`](./reports/figures).
 
 ## Repository layout
 
@@ -303,10 +383,10 @@ src/
   models.py           split protocols, benchmark harness, leakage check, curves
   gnn.py              CGCNN: graph builder, gated message passing, trainer
   screening.py        ensemble predictions, practicality filters, candidate ranking
-  plots.py            9 figures
+  plots.py            10 figures
   run_all.py          7-stage pipeline + generated report
 data/                 raw/ and processed/ (not committed)
-reports/              REPORT.md, CSVs, figures/
+reports/              REPORT.md, CSVs, figures/, gnn_ladder.json
 ```
 
 ## Limitations
